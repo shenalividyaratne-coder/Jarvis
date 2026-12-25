@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jarvis</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eef4f6;--ink:#0d2533;--dim:#547382;--line:#0d253322;--wave:#006c91;--hot:#a85a00;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#06131d;--ink:#d8eef5;--dim:#7197a8;--line:#7fe3ff1c;--wave:#7fe3ff;--hot:#ffb454;color-scheme:dark}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg) linear-gradient(var(--line) 1px,transparent 1px) 0 0/32px 32px;background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);color:var(--ink);font:300 15px/1.55 "IBM Plex Sans",system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{height:100%;display:grid;grid-template-columns:1.2fr 1fr;grid-template-rows:auto 1fr;gap:0 24px;padding:20px 24px}
+header{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:12px}
+h1{font-weight:300;font-size:22px;letter-spacing:.3em}
+#stage{position:relative;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:pointer}
+#eq,#state{position:absolute;left:0;color:var(--dim);font-variant-numeric:tabular-nums}
+#eq{bottom:0;font-style:italic}#state{top:16px;color:var(--ink)}
+section{display:flex;flex-direction:column;min-height:0;border-left:1px solid var(--line);padding-left:24px}
+#log{flex:1;overflow-y:auto;padding:16px 0}
+#log p{margin-bottom:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+#log .me{color:var(--dim);text-align:right}
+#log .j{border-left:2px solid var(--wave);padding-left:12px}
+form{display:flex;gap:8px}
+input,select,button{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:2px;padding:9px 12px}
+input,select{flex:1;min-width:0;width:100%}
+button{cursor:pointer}button:hover,:focus-visible{border-color:var(--wave);outline:none}
+dialog{margin:auto;background:var(--bg);color:var(--ink);border:1px solid var(--wave);padding:24px;width:min(420px,92vw)}
+#audio{display:flex;gap:12px;align-items:center;margin-bottom:8px}#audio label{flex:1;display:flex;gap:8px;align-items:center;color:var(--dim)}#audio input{padding:0;accent-color:var(--wave)}
+dialog{max-height:90vh;overflow:auto}
+dialog label{display:block;margin-bottom:14px;color:var(--dim)}
+@media(max-width:760px){main{grid-template-columns:1fr;grid-template-rows:auto 40% 1fr;padding:14px}section{border:0;padding:0}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>J.A.R.V.I.S.</h1><button id="cfg">Settings</button></header>
+<div id="stage"><canvas id="c" aria-label="Tap to speak"></canvas><div id="state" role="status"></div><div id="eq"></div></div>
+<section>
+<div id="log" aria-live="polite"></div>
+<div id="audio"><button type="button" id="stop">Stop speaking</button><label>Volume <input type="range" id="vol" min="0" max="1" step="0.05"></label></div>
+<form id="f"><input id="q" placeholder="Speak or type, miss" autocomplete="off" aria-label="Message"><button type="button" id="mic">Speak</button><button>Send</button></form>
+</section>
+</main>
+<dialog id="d">
+<label>Groq API key<input id="key" type="password"></label>
+<label>Model (loads once the key is entered)<select id="model"></select></label>
+<label>Voice server address<input id="url" type="url" placeholder="https://jarvis-voice.yourname.workers.dev"></label>
+<label>Voice passcode<input id="pass" type="password"></label>
+<label>Backup voice (phone)<select id="voice"></select></label>
+<button type="button" id="test">Test voice</button> <span id="note" role="status"></span><br><br>
+<button id="save">Save settings</button> <button id="wipe">Erase memory</button>
+</dialog>
+<script>
+const $=id=>document.getElementById(id), API="https://api.groq.com/openai/v1";
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem("jv_"+k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem("jv_"+k,JSON.stringify(v))}catch{}};
+let cfg=load("cfg",{key:"",model:"",voice:"",url:"",pass:"",vol:1}), history=load("history",[]), facts=load("facts",[]), state="Standing by", busy=false;
+
+const persona=()=>`You are Jarvis, a male AI assistant with a calm, precise British manner and dry wit. Always address the user as "miss". Keep replies short enough to be spoken aloud. You cannot yet access calendars, messages or other apps; say so if asked. Current time: ${new Date().toString()}.
+Things the user asked you to remember:\n${facts.join("\n")||"nothing yet"}`;
+
+function add(who,text){const p=document.createElement("p");p.className=who;p.textContent=text;$("log").append(p);$("log").scrollTop=1e9}
+function setState(s){state=s;$("state").textContent=s}
+
+// Speech: Fish Audio through your private server, phone voice as backup.
+const player=new Audio();
+let ctx,analyser,gain,ctl,samples;
+function unlock(){
+  if(!ctx){
+    ctx=new AudioContext();analyser=ctx.createAnalyser();analyser.fftSize=256;gain=ctx.createGain();
+    ctx.createMediaElementSource(player).connect(analyser).connect(gain).connect(ctx.destination);
+    samples=new Uint8Array(analyser.fftSize);gain.gain.value=cfg.vol??1;
+  }
+  ctx.resume();
+}
+addEventListener("pointerdown",unlock);addEventListener("keydown",unlock);
+player.onplaying=()=>{setState("Speaking");$("note").textContent="Playing."};
+player.onended=()=>setState("Standing by");
+
+function stop(){ctl?.abort();ctl=null;player.pause();speechSynthesis.cancel();setState("Standing by")}
+
+function phoneVoice(text){
+  const u=new SpeechSynthesisUtterance(text), v=speechSynthesis.getVoices();
+  u.voice=v.find(x=>x.name===cfg.voice)||v.find(x=>x.lang==="en-GB")||null;
+  u.pitch=.9;u.volume=cfg.vol??1;
+  u.onstart=()=>setState("Speaking");u.onend=u.onerror=()=>setState("Standing by");
+  speechSynthesis.speak(u);
+}
+
+async function playStream(res,signal){
+  const type="audio/mpeg";
+  if(!window.MediaSource?.isTypeSupported(type)){
+    player.src=URL.createObjectURL(await res.blob());return player.play();
+  }
+  const ms=new MediaSource();player.src=URL.createObjectURL(ms);
+  await new Promise(r=>ms.addEventListener("sourceopen",r,{once:true}));
+  const buf=ms.addSourceBuffer(type), reader=res.body.getReader();
+  let started=false;
+  for(;;){
+    const {done,value}=await reader.read();
+    if(signal.aborted)return;
+    if(done)break;
+    await new Promise((ok,no)=>{buf.onupdateend=ok;buf.onerror=no;buf.appendBuffer(value)});
+    if(!started){started=true;await player.play()}
+  }
+  ms.endOfStream();
+}
+
+async function speak(text){
+  stop();
+  if(!cfg.url)return phoneVoice(text);
+  const mine=ctl=new AbortController();
+  const timer=setTimeout(()=>mine.abort("timeout"),20000);
+  setState("Thinking");
+  try{
+    const res=await fetch(cfg.url,{method:"POST",signal:mine.signal,headers:{"Content-Type":"application/json","X-Passcode":cfg.pass},body:JSON.stringify({text})});
+    clearTimeout(timer);
+    if(!res.ok)throw Error((await res.text()).slice(0,200)||"Error "+res.status);
+    await playStream(res,mine.signal);
+  }catch(e){
+    clearTimeout(timer);
+    if(mine.signal.aborted&&mine.signal.reason!=="timeout")return;
+    const why=mine.signal.reason==="timeout"?"The voice server took too long.":e.message==="Failed to fetch"?"Can't reach the voice server. Check its address and your connection.":e.message;
+    add("j","Voice connection failed, miss: "+why);$("note").textContent=why;
+    phoneVoice(text);
+  }
+}
+$("stop").onclick=stop;
+$("vol").value=cfg.vol??1;
+$("vol").oninput=e=>{cfg.vol=+e.target.value;if(gain)gain.gain.value=cfg.vol;save("cfg",cfg)};
+
+async function ask(text){
+  if(busy||!text.trim())return;
+  if(!cfg.key||!cfg.model){openCfg();return}
+  busy=true;add("me",text);setState("Thinking");
+  const m=text.match(/^(?:jarvis,?\s*)?remember (?:that )?(.+)/i);
+  if(m){facts.push(m[1]);save("facts",facts)}
+  const msgs=[...history.slice(-20),{role:"user",content:text}];
+  try{
+    const r=await fetch(API+"/chat/completions",{method:"POST",headers:{Authorization:"Bearer "+cfg.key,"Content-Type":"application/json"},body:JSON.stringify({model:cfg.model,messages:[{role:"system",content:persona()},...msgs]})});
+    const data=await r.json();
+    if(!r.ok)throw Error(data.error?.message||r.status);
+    const reply=data.choices[0].message.content;
+    history=[...msgs,{role:"assistant",content:reply}].slice(-40);save("history",history);
+    add("j",reply);setState("Standing by");speak(reply);
+  }catch(e){add("j","I couldn't reach Groq, miss: "+e.message);setState("Standing by")}
+  busy=false;
+}
+$("f").onsubmit=e=>{e.preventDefault();ask($("q").value);$("q").value=""};
+
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+function listen(){
+  if(!SR){add("j","This browser can't take dictation, miss. Try Chrome, or type.");return}
+  if(state==="Listening")return;
+  stop();
+  const r=new SR();r.lang="en-US";
+  r.onresult=e=>ask(e.results[0][0].transcript);
+  r.onerror=e=>add("j","Microphone problem, miss: "+e.error);
+  r.onend=()=>{if(state==="Listening")setState("Standing by")};
+  setState("Listening");r.start();
+}
+$("mic").onclick=$("c").onclick=listen;
+
+async function models(){
+  const key=$("key").value.trim();if(!key)return;
+  try{
+    const r=await fetch(API+"/models",{headers:{Authorization:"Bearer "+key}});
+    if(!r.ok)throw 0;
+    const ids=(await r.json()).data.map(x=>x.id).filter(i=>!/whisper|tts|guard|orpheus/i.test(i)).sort();
+    $("model").replaceChildren(...ids.map(i=>new Option(i)));
+    $("model").value=ids.includes(cfg.model)?cfg.model:ids.find(i=>/gpt-oss|llama/.test(i))||ids[0];
+  }catch{$("model").replaceChildren(new Option("Could not load models. Check the key.",""))}
+}
+function openCfg(){
+  $("key").value=cfg.key;
+  $("voice").replaceChildren(new Option("British default",""),...speechSynthesis.getVoices().map(v=>new Option(v.name)));
+  $("voice").value=cfg.voice;$("url").value=cfg.url||"";$("pass").value=cfg.pass||"";$("note").textContent="";models();$("d").showModal();
+}
+$("cfg").onclick=openCfg;$("key").onchange=models;
+function readSettings(){cfg={...cfg,key:$("key").value.trim(),model:$("model").value,voice:$("voice").value,url:$("url").value.trim(),pass:$("pass").value.trim()};save("cfg",cfg)}
+$("save").onclick=()=>{readSettings();$("d").close()};
+$("test").onclick=()=>{readSettings();unlock();$("note").textContent="Connecting…";speak("Good day, miss. All systems are online.")};
+$("wipe").onclick=()=>{history=[];facts=[];save("history",history);save("facts",facts);$("log").replaceChildren();$("d").close()};
+
+// Polar standing wave: r(θ,t) = R + A sin(nθ) cos(ωt)
+const c=$("c"),g=c.getContext("2d"),still=matchMedia("(prefers-reduced-motion:reduce)").matches;
+const modes={"Standing by":[3,.04,1],Listening:[8,.11,5],Thinking:[13,.07,8],Speaking:[6,.15,6]};
+let A=.04,t=0,last=0;
+function draw(now){
+  const d=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;
+  if(c.width!==w*d||c.height!==h*d){c.width=w*d;c.height=h*d}
+  g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);
+  const [n,target,om]=modes[state],css=getComputedStyle(document.body),wave=css.getPropertyValue(state==="Thinking"?"--hot":"--wave");
+  let level=target;
+  if(state==="Speaking"&&analyser&&!player.paused){analyser.getByteTimeDomainData(samples);level=.02+Math.min(.22,Math.hypot(...samples.map(v=>(v-128)/128))/Math.sqrt(samples.length))}
+  A+=(level-A)*(state==="Speaking"?.35:.08);if(!still)t+=Math.min(now-last,50)/1000;last=now;
+  const x=w/2,y=h/2,R=Math.min(w,h)*.3;
+  g.strokeStyle=css.getPropertyValue("--dim");g.lineWidth=1;g.beginPath();
+  for(let i=0;i<120;i++){const a=i/120*2*Math.PI,l=i%10?4:11;g.moveTo(x+Math.cos(a)*R*1.35,y+Math.sin(a)*R*1.35);g.lineTo(x+Math.cos(a)*(R*1.35+l),y+Math.sin(a)*(R*1.35+l))}
+  g.stroke();g.strokeStyle=wave;
+  for(let k=0;k<5;k++){g.globalAlpha=1-k*.19;g.beginPath();
+    for(let i=0;i<=360;i++){const a=i*Math.PI/180,r=R*(1-k*.09)+R*A*Math.sin(n*a+k*.5)*Math.cos(om*t-k*.4);g.lineTo(x+r*Math.cos(a),y+r*Math.sin(a))}
+    g.stroke()}
+  g.globalAlpha=1;
+  $("eq").textContent=`r(θ,t) = R + ${A.toFixed(2)}R sin ${n}θ cos ${om}t`;
+  requestAnimationFrame(draw);
+}
+setState(state);requestAnimationFrame(draw);
+history.slice(-6).forEach(m=>add(m.role==="user"?"me":"j",m.content));
+if(!history.length)add("j","Good day, miss. Open Settings and give me a Groq key, and we can begin.");
+</script>
+</body>
+</html>
